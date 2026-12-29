@@ -8,12 +8,12 @@
  * — all invisible. The guard never asks anyone to clean the past.
  */
 import {
-  extractStyling, normalizeHex, nearestColor, nearestLength,
+  extractStyling, classStringStyling, normalizeHex, nearestColor, nearestLength,
   isCodeFile, isStyleFile, typefaceOf, GENERIC_FONTS,
-  definedComponents, exemptReason,
+  definedComponents, componentNamesIn, duplicateCopies, isPageFile, exemptReason,
   EXTRA_KINDS, extraValue, fontDeclarations,
-  WIDGET_CSS_RE, isLibraryClass, PALETTE_CLASS_RE, blankComments, kitPaintFindings,
-  tokenTwinFindings, avoidedImportFindings, isChartFile, chartFindings,
+  WIDGET_CSS_RE, isLibraryClass, kitPaintFindings, paletteFindings, installedFile,
+  tokenTwinFindings, avoidedImportFindings, isChartFile, chartFindings, handmadeButtonFindings,
 } from 'roast-my-design-system/engine';
 
 // Folder membership, the way the engine's own splits do it.
@@ -63,9 +63,11 @@ const samePath = (a, b) => a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`)
  * Which files to leave alone. The whole file decides, not the added lines: a
  * satori import or an SVG drawing sits at the top of a file a diff may never
  * touch. readFile is how the caller hands over the working tree; without one
- * the added lines stand in, which sees less and so exempts less.
+ * the added lines stand in, which sees less and so exempts less. email is
+ * where the repo keeps its emails (roast 9.2.3): a file is an email because
+ * it is one, not because its path mentions one.
  */
-function exemptFiles(added, readFile) {
+function exemptFiles(added, readFile, email = null) {
   const text = new Map();
   for (const { file } of added) {
     if (text.has(file)) continue;
@@ -75,7 +77,7 @@ function exemptFiles(added, readFile) {
   }
   const verdict = new Map();
   return (file) => {
-    if (!verdict.has(file)) verdict.set(file, Boolean(exemptReason(file, text.get(file) ?? '')));
+    if (!verdict.has(file)) verdict.set(file, Boolean(exemptReason(file, text.get(file) ?? '', { email })));
     return verdict.get(file);
   };
 }
@@ -103,40 +105,91 @@ export function judge(added, system, { readFile, readBase } = {}) {
   const counted = prof.registry?.countedDirs ?? [];
   const variants = prof.registry?.variants ?? [];
   const blockDirs = prof.registry?.blockDirs ?? [];
-  const outOfScope = (file) => underAny(file, installed) || (counted.length > 0 && !underAny(file, counted));
+  // Installed code is not the change's sin, file by file (roast 9.5.0): a
+  // component of the team's own kept in the shadcn catalogue folder is the
+  // team's, and judged. An engine older than 9.5.0 hands no installedFrom,
+  // and the folders stand in.
+  const isInstalled = prof.installedFrom
+    ? (file) => installedFile(prof.installedFrom, file, underAny)
+    : (file) => underAny(file, installed);
+  const outOfScope = (file) => isInstalled(file) || (counted.length > 0 && !underAny(file, counted));
   const whole = new Map();
   const wholeText = (file) => {
     if (!whole.has(file)) { let t = null; if (readFile) { try { t = readFile(file); } catch { t = null; } } whole.set(file, t); }
     return whole.get(file);
   };
   const isWidgetFile = (file) => underAny(file, prof.widgetDirs) || WIDGET_CSS_RE.test(wholeText(file) ?? '');
-  const paletteRe = new RegExp(PALETTE_CLASS_RE.source, 'g');
-  // The added line with its comments blanked, the way the report and the
-  // live checks read a file before matching (roast 8.4.4): a class named in
-  // a comment paints nothing. Blanked from the whole file when it is at hand,
-  // so a block comment opened on an earlier line still counts as a comment.
-  const blanked = new Map();
-  const codeText = (file, lineNo, text) => {
-    const w = wholeText(file);
-    if (w == null) return blankComments(text);
-    if (!blanked.has(file)) blanked.set(file, blankComments(w).split('\n'));
-    // blanking keeps every character's place, so the file's line is the
-    // diff's line only if the lengths match; otherwise the file has moved on
-    const l = blanked.get(file)[lineNo - 1];
-    return l != null && l.length === text.length ? l : blankComments(text);
+  // The palette rule, in the engine's words (roast 9.4.0, lib/palette.mjs):
+  // which vocabulary a palette class is judged against was decided once by
+  // the profile, a Tailwind theme's own names, shadcn's, or the repo's own
+  // theme under a shadcn kit; null is the rule switched off (no theme, or
+  // shadcn in utility-class mode, where the palette is the theme). The guard
+  // used to keep a gate of its own (the configured sheet's :root rows) and
+  // was silent on 11 of 48 fleet shadcn repos where the live checks spoke.
+  const palette = prof.palette ?? null;
+  const paletteAdvice = (f) => `the theme names its colours in ${f.themeFile}; use ${f.example} as the class. ${f.fix.replace(/^Use a theme token as the class \([^)]*\)\.\s*/, '').replace(/\.$/, '')}`;
+
+  // Class strings are read on the whole file (roast 9.6.0): a class list
+  // built with cn() or cva() usually runs over several lines, and a line read
+  // on its own never shows the call it belongs to. The values the whole file
+  // places on an added line replace what that line's own class strings gave;
+  // everything else on the line (an inline style, a raw hex) is read from the
+  // line as before. Without the whole file, or when the file has moved on
+  // from the diff, the line stands in.
+  const classLines = new Map();
+  const classOnLines = (file) => {
+    if (!classLines.has(file)) {
+      const w = wholeText(file);
+      if (w == null) classLines.set(file, null);
+      else {
+        const starts = [0];
+        for (let i = 0; i < w.length; i++) if (w[i] === '\n') starts.push(i + 1);
+        const lineOf = (index) => {
+          let lo = 0, hi = starts.length - 1;
+          while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= index) lo = mid; else hi = mid - 1; }
+          return lo + 1;
+        };
+        const byLine = new Map();
+        const found = classStringStyling(w);
+        for (const kind of ['colors', 'spacing', 'arbitrary']) {
+          for (const h of found[kind]) {
+            const ln = lineOf(h.index);
+            if (!byLine.has(ln)) byLine.set(ln, { colors: [], spacing: [], arbitrary: [] });
+            byLine.get(ln)[kind].push(h);
+          }
+        }
+        classLines.set(file, { byLine, lines: w.split('\n') });
+      }
+    }
+    return classLines.get(file);
+  };
+  const seenOn = (file, line, text, css) => {
+    const seen = extractStyling(text, { css });
+    if (css) return seen;
+    const whole = classOnLines(file);
+    if (!whole || whole.lines[line - 1] !== text) return seen;
+    const own = classStringStyling(text);
+    const minus = (all, mine) => { const at = new Set(mine.map((h) => h.index)); return all.filter((h) => !at.has(h.index)); };
+    const here = whole.byLine.get(line) ?? { colors: [], spacing: [], arbitrary: [] };
+    return {
+      ...seen,
+      colors: [...minus(seen.colors, own.colors), ...here.colors],
+      spacing: [...minus(seen.spacing, own.spacing), ...here.spacing],
+      arbitrary: [...minus(seen.arbitrary, own.arbitrary), ...here.arbitrary],
+    };
   };
 
   // The system was learned from the tree that already CONTAINS these added
   // lines, so a new value would vouch for itself. A value is only "known"
   // if the repo uses it more times than this change added it.
-  const exempt = exemptFiles(added, readFile);
+  const exempt = exemptFiles(added, readFile, system.email ?? null);
   const addedLengths = new Map(), addedFaces = new Map();
   const addedExtras = { radius: new Map(), fontsize: new Map(), shadow: new Map() };
   for (const { file, line, text } of added) {
     if (exempt(file) || outOfScope(file)) continue;
     const css = isStyleFile(file);
     if (!css && !isCodeFile(file)) continue;
-    for (const s of extractStyling(text, { css }).spacing) {
+    for (const s of seenOn(file, line, text, css).spacing) {
       addedLengths.set(s.value, (addedLengths.get(s.value) ?? 0) + 1);
     }
     if (css) {
@@ -163,6 +216,9 @@ export function judge(added, system, { readFile, readBase } = {}) {
   }
   // "use var(--blue-500)", not "go hunt this hex": name a value when the
   // system defines it as a custom property.
+  const statesTokens = (file) => (system.tokenSources ?? []).some((t) => samePath(t, file));
+  // on a kit repo the theme is where a colour is decided (mcp/knowledge reads it the same way)
+  const themeFile = system.profile?.kit?.themeFiles?.[0] ?? system.tokenFile ?? null;
   const named = (value) => {
     // shadcn-style tokens are defined as bare triplets (--primary: 222.2 47.4%
     // 11.2%) but normalised to hsl(...); try the unwrapped form too.
@@ -178,12 +234,13 @@ export function judge(added, system, { readFile, readBase } = {}) {
   const knownFaces = new Set(
     [...faceCounts].filter(([face, n]) => n > (addedFaces.get(face) ?? 0)).map(([face]) => face)
   );
-  // Components the repo already defines, by name. Pages are routes rather than
-  // reusable parts, so two of a name there is not a second Button.
+  // Components the repo already defines, by name: the whole ledger. What
+  // counts as a second copy is the engine's call (duplicateCopies), so the
+  // guard and the report give one answer. A page, a framework's Route, a
+  // story, a wrapper and two icon libraries colliding are not second copies.
   const componentsByName = new Map();
   if (definedComponents && Array.isArray(system.components)) {
     for (const c of system.components) {
-      if (c.isPage) continue;
       const list = componentsByName.get(c.name) ?? [];
       list.push(c);
       componentsByName.set(c.name, list);
@@ -204,7 +261,7 @@ export function judge(added, system, { readFile, readBase } = {}) {
     if (!kit) return null;
     if (!kitJudged.has(file)) {
       const w = wholeText(file);
-      const j = w == null ? null : kitPaintFindings(w, kit, { file });
+      const j = w == null ? null : kitPaintFindings(w, kit, { file, email: system.email ?? null });
       if (!j || j.exempt) kitJudged.set(file, null);
       else {
         const byLine = new Map();
@@ -233,12 +290,56 @@ export function judge(added, system, { readFile, readBase } = {}) {
     return isChartFile(file, w ?? '');
   };
 
+  // A hand-rolled second <Button> is the most expensive thing a pull request
+  // can add, and it was the one thing the guard could not see. The scan
+  // includes this change, so the new copy is in the ledger too: what counts
+  // is whether the name lives anywhere ELSE, and the engine answers that the
+  // way the report does (duplicateCopies).
+  const definedByFile = new Map();
+  const definedIn = (file) => {
+    if (!definedByFile.has(file)) definedByFile.set(file, new Set(componentNamesIn(wholeText(file) ?? '', file)));
+    return definedByFile.get(file);
+  };
+  const secondCopies = (file, line, text) => {
+    const out = [];
+    if (!componentsByName.size) return out;
+    // what the whole file defines for the report, kept to what this line declares
+    const onLine = new Set(definedComponents(text));
+    const names = wholeText(file) === null
+      ? [...onLine]
+      : [...definedIn(file)].filter((n) => onLine.has(n) || new RegExp(`\\bclass\\s+${n}\\b`).test(text));
+    for (const name of names) {
+      const variantOf = (f) => variants.find((v) => underAny(f, [v])) ?? null;
+      const counted = system.duplicates?.get?.(name)?.copies.map((c) => c.file) ?? null;
+      const elsewhere = duplicateCopies({ name, file, isPage: isPageFile(file) }, componentsByName.get(name), counted, samePath)
+        // a registry keeps the same component in sibling variants, and a
+        // block installs alone: neither is a second Button
+        .filter((c) => !(variantOf(file) && variantOf(c.file) && variantOf(c.file) !== variantOf(file)))
+        .filter((c) => !(underAny(file, blockDirs) && underAny(c.file, blockDirs)));
+      if (!elsewhere.length) continue;
+      const best = [...elsewhere].sort((a, b) => b.usageCount - a.usageCount)[0];
+      out.push({
+        file, line, kind: 'component', value: name,
+        // never open the advice with the path: the report capitalises the
+        // first letter, and a capitalised path is the wrong path
+        advice: elsewhere.length > 1
+          ? `${elsewhere.length} other files define it too; import ${best.file}, the one the codebase leans on`
+          : `import ${best.file} rather than starting a second one${best.usageCount ? `, which ${best.usageCount} place${best.usageCount === 1 ? '' : 's'} already do` : ''}`,
+      });
+    }
+    return out;
+  };
+
   for (const { file, line, text } of added) {
-    if (exempt(file) || outOfScope(file)) continue;
+    if (outOfScope(file)) continue;
     const css = isStyleFile(file);
     if (!css && !isCodeFile(file)) continue;
+    // The exemptions are about styling: what an email, a drawing or a crash
+    // page cannot take from the system. A second copy of a component is a
+    // second copy in any medium, and the report counts it.
+    if (exempt(file)) { if (!css) findings.push(...secondCopies(file, line, text)); continue; }
 
-    const seen = extractStyling(text, { css });
+    const seen = seenOn(file, line, text, css);
 
     const chart = !css && isChart(file);
     if (chart) {
@@ -259,7 +360,21 @@ export function judge(added, system, { readFile, readBase } = {}) {
 
     for (const c of seen.colors) {
       if (onKit || chart) break; // the kit rule or the chart rule owns colours here
-      if (tokenSet.has(c.value)) continue; // disciplined token use
+      if (tokenSet.has(c.value)) {
+        // A token's raw value is the definition only inside a file that
+        // states the palette (system.tokenSources, roast 9.1.3). Anywhere
+        // else it is the value pasted where the name belongs: the system
+        // cannot see it, and the next reader copies the hex.
+        if (!system.tokenSources || statesTokens(file)) continue;
+        const n = named(c.value);
+        findings.push({
+          file, line, kind: 'color', value: c.value,
+          advice: n !== c.value
+            ? `this is already the token ${n}; use the name, not the value`
+            : `the theme already holds this value${themeFile ? ` (${themeFile})` : ''}; read it from there rather than pasting it`,
+        });
+        continue;
+      }
       const near = c.value.startsWith('#') ? nearestColor(c.value, system.tokens) : null;
       findings.push({
         file, line, kind: 'color', value: c.value,
@@ -308,30 +423,7 @@ export function judge(added, system, { readFile, readBase } = {}) {
       });
     }
 
-    // A hand-rolled second <Button> is the most expensive thing a pull request
-    // can add, and it was the one thing the guard could not see. The scan
-    // includes this change, so the new copy is in the ledger too: what counts
-    // is whether the name lives anywhere ELSE.
-    if (!css && componentsByName.size) {
-      for (const name of definedComponents(text)) {
-        const variantOf = (f) => variants.find((v) => underAny(f, [v])) ?? null;
-        const elsewhere = (componentsByName.get(name) ?? []).filter((c) => !samePath(c.file, file))
-          // a registry keeps the same component in sibling variants, and a
-          // block installs alone: neither is a second Button
-          .filter((c) => !(variantOf(file) && variantOf(c.file) && variantOf(c.file) !== variantOf(file)))
-          .filter((c) => !(underAny(file, blockDirs) && underAny(c.file, blockDirs)));
-        if (!elsewhere.length) continue;
-        const best = [...elsewhere].sort((a, b) => b.usageCount - a.usageCount)[0];
-        findings.push({
-          file, line, kind: 'component', value: name,
-          // never open the advice with the path: the report capitalises the
-          // first letter, and a capitalised path is the wrong path
-          advice: elsewhere.length > 1
-            ? `${elsewhere.length} other files define it too; import ${best.file}, the one the codebase leans on`
-            : `import ${best.file} rather than starting a second one${best.usageCount ? `, which ${best.usageCount} place${best.usageCount === 1 ? '' : 's'} already do` : ''}`,
-        });
-      }
-    }
+    if (!css) findings.push(...secondCopies(file, line, text));
 
     for (const a of seen.arbitrary) {
       findings.push({
@@ -357,15 +449,13 @@ export function judge(added, system, { readFile, readBase } = {}) {
       }
     }
 
-    // A palette class where a theme variable exists (a shadcn kit in
-    // CSS-variable mode): paint from a tin. The same pattern the report
-    // counts per 100 files; here, per added line.
-    if (!css && prof.paletteReady) {
-      for (const m of codeText(file, line, text).matchAll(paletteRe)) {
-        findings.push({
-          file, line, kind: 'palette', value: m[0],
-          advice: `a theme token covers this; use it as the class (bg-primary, text-muted-foreground), or add one${prof.sheetFile ? ` to ${prof.sheetFile}` : ' to the theme'} once`,
-        });
+    // A palette class where the theme names its colours: judged on the
+    // whole file below, with the twin and import checks, so a class named
+    // in a comment opened on an earlier line still paints nothing. Without
+    // the whole file the added line stands in.
+    if (!css && palette && wholeText(file) == null) {
+      for (const f of paletteFindings(text, palette, { file })) {
+        findings.push({ file, line, kind: 'palette', value: f.value, advice: paletteAdvice(f) });
       }
     }
 
@@ -408,13 +498,27 @@ export function judge(added, system, { readFile, readBase } = {}) {
     if (!css && !isCodeFile(file)) continue;
     const w = wholeText(file);
     if (w == null) continue;
+    // the palette rule on the whole file, kept to the added lines; a story,
+    // a demo and a kit door are left out by the engine, as in the report
+    if (!css && palette) {
+      for (const f of paletteFindings(w, palette, { file })) {
+        const line = lineAt(w, f.index);
+        if (lines.has(line)) findings.push({ file, line, kind: 'palette', value: f.value, advice: paletteAdvice(f) });
+      }
+    }
     const hits = css
       ? (system.tokenDefs && w.includes('--') ? tokenTwinFindings(w, {
           before: baseText(file),
           others: system.tokenDefs.filter((d) => !samePath(d.file, file)),
           tailwind: prof.kind === 'tailwind' || /@theme\b/.test(w),
         }) : [])
-      : (system.duplicates ? avoidedImportFindings(w, { file, before: baseText(file), dupes: system.duplicates }) : []);
+      : [
+        ...(system.duplicates ? avoidedImportFindings(w, { file, before: baseText(file), dupes: system.duplicates }) : []),
+        // a button built from scratch where the file's own package can
+        // import the repo's Button (roast 9.2.0); a warning in the engine,
+        // a finding here, on the line the button starts
+        ...(system.buttons?.length ? handmadeButtonFindings(w, { file }, system) : []),
+      ];
     for (const f of hits) {
       const line = lineAt(w, f.index);
       if (!lines.has(line)) continue;

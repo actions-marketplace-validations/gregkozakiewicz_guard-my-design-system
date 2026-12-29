@@ -40,7 +40,9 @@ it updates that same comment. It never adds more comments:
 ## What it catches
 
 - **A hard-coded colour where a token exists.** The finding names the token:
-  `var(--blue-500)`, not just a hex code. This works across colour notations:
+  `var(--blue-500)`, not just a hex code. A token's own value pasted into a
+  component or a stylesheet counts too: the finding says use the name, not
+  the value. This works across colour notations:
   a hex stray is matched to an hsl or oklch token, including shadcn's
   bare-triplet variables. Dark-theme values count as the system too, so a
   stray in a dark block snaps to the dark token, never its light twin.
@@ -54,8 +56,17 @@ it updates that same comment. It never adds more comments:
 - **An inline `style={{ }}` block.** Styling written there is invisible to the
   system and to every agent that reads the file. Blocks built from variables
   are decided elsewhere, so they are left alone.
+- **A button built from scratch where the repo already has a Button.** A
+  styled button, or a button tag dressed as one, in a file whose package
+  can import a Button that at least 20 files already use. The finding
+  gives the import line. Rows, tabs, close crosses and select triggers
+  built on a button tag are left alone.
 - **A second definition of a component you already have.** The finding names
-  the file that already defines it, and how many places use that one.
+  the file that already defines it, and how many places use that one. Web
+  components registered by tag count too. What a copy is, is the roast
+  report's answer: a framework's `Route` or `Layout`, a page, a story, an
+  email template and a wrapper built on the component it shares a name with
+  are not second copies.
 - **A new import of a duplicate component.** When a name is defined in more
   than one file and one copy is clearly the main one, importing another copy
   is flagged. The finding names the main copy, how often each is used, and
@@ -67,9 +78,16 @@ it updates that same comment. It never adds more comments:
   token named: `--color-overdue-soft (#fff4e5) is a twin of the existing
   --color-warning-soft (#fdf5e6)`. Numbered steps such as `gray-100` and
   shadcn's own theme variables are never compared.
-- **A palette colour where a theme variable exists.** On a shadcn repo whose
-  theme file holds the variables, `text-slate-500` in the app's own code is
-  flagged and the theme file named. Off on utility-class installs.
+- **A palette colour where the theme names its colours.** On a repo with a
+  Tailwind theme of its own, `text-gray-500` is flagged with the theme's
+  nearest colour as the class to use (`text-ink-quiet`) and the theme file to
+  add one to when none fits. On a shadcn repo, `text-slate-500` in the app's
+  own code is flagged the same way, with a shadcn class named, whether the
+  theme sits under `:root`, inside a `@theme` block or in a sibling package.
+  A shadcn repo that keeps a theme of its own and none of shadcn's rows is
+  judged against that theme. Off on utility-class installs, where the
+  palette is the theme. The same rule, in the same words, as the roast
+  report's live checks.
 - **A chart colour written by hand.** A chart needs several colours that
   differ from each other, and most design systems never name them, so the
   chart rule (roast 8.8) has three answers. Where the repo keeps a chart
@@ -92,9 +110,11 @@ it updates that same comment. It never adds more comments:
 It reads the repo the way the roast report does. On a kit repo the theme's
 colours are the token set, and a colour the theme already holds is flagged
 on a kit component all the same: writing it by hand is the exact mistake the
-check exists for. On a shadcn repo the
-installed catalogue, installed registries and kit blocks are not judged:
-`shadcn add` is not a sin. On a repo that publishes a shadcn registry only
+check exists for. On a shadcn repo
+shadcn's own components, installed registries and kit blocks are not judged:
+`shadcn add` is not a sin. A component of the team's own kept in the same
+folder (`components/ui/status-banner.tsx`) is the team's, and is judged like
+any other file. On a repo that publishes a shadcn registry only
 the published folders are judged. `!important` in an embedded widget's
 stylesheet, or on a selector made of a library's own class names, is the
 medium and passes.
@@ -228,12 +248,21 @@ updating PR comment works on GitHub only, for now.
   your CI runner. Nothing about your code leaves it.
 - **Fair exemptions, shared with roast.** Some files cannot be on-system, so
   judging them would be crying wolf. Email and print styling has to be inline,
-  because there is no cascade to inherit. An OG card or a PDF invoice is a
-  picture drawn with code. A canvas renderer draws pixels. A file that draws
-  SVG is artwork, not interface. The guard reads that list from the roast
+  because there is no cascade to inherit. A file counts as an email when it is
+  one, by its email kit, its markup or the email folder it sits in, not when
+  its name mentions email: a sign-in form is judged like any screen. An OG card or a PDF invoice is a
+  picture drawn with code, and so is a page a headless browser prints to a PDF. A canvas renderer draws pixels. A file that draws
+  SVG as an icon, a logo or an illustration is artwork, not interface, and an
+  icon is never a second copy of the component it is named after. The guard reads that list from the roast
   engine rather than keeping its own, so the two can never drift apart and
-  give you different answers about the same file. Defining a new token is
-  extending the system, not a problem.
+  give you different answers about the same file. The exemptions are about
+  styling: a second `Logo` is still a second `Logo`, and is flagged. Defining
+  a new token is extending the system, not a problem.
+- **Only the files the roast report reads.** The report leaves out docs
+  sites, examples, demos, stories and tests, because their styling is not the
+  product's. The guard leaves the same files out, using the list of files the
+  roast engine read, and its comment says how many changed files that was. A
+  website folder that holds the product itself is still read and judged.
 - **Every finding comes with a fix.** The guard names the on-system value the
   author probably meant, so most fixes take under a minute and no meeting.
 
